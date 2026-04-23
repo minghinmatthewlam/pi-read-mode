@@ -25,7 +25,7 @@ pi install git:github.com/minghinmatthewlam/pi-read-mode
 - **Keyboard scrolling** — arrow keys, Page Up/Down, Home/End
 - **Mouse/trackpad scrolling** — scroll wheel works in the viewport
 - **Paste support** — text paste and image-to-filepath paste (via Ghostty/iTerm2)
-- **Composer at bottom** — single-line input with Emacs-style editing
+- **Composer at bottom** — input with Emacs-style editing that wraps across multiple lines as you type
 
 ## Usage
 

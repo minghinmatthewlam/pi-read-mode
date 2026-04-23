@@ -30,7 +30,11 @@ interface ReadModeResult { text: string }
 // ── Constants ───────────────────────────────────────────────────────────────
 
 const HEADER_LINES = 4;
-const FOOTER_LINES = 5;
+// Footer rows that are constant regardless of input wrapping:
+//   [below-indicator] + [hr] + [hr] + [help]
+const FOOTER_STATIC_LINES = 4;
+const INPUT_PREFIX = "> ";
+const INPUT_PREFIX_WIDTH = 2;
 const SCROLL_STEP_MOUSE = 3;
 
 // Pre-compiled regexes for mouse sequence parsing
@@ -57,6 +61,10 @@ class ReadModeComponent implements Component, Focusable {
 	private fullscreenActive = false;
 	private needsFullscreenSetup = true;
 	private startAtBottom = false;
+	// Number of visual rows the input currently occupies (wrapped). Updated
+	// each render and used by vh()/maxScroll() so key handlers (PgUp/PgDn)
+	// compute page size against the true viewport.
+	private inputVisualLines = 1;
 
 	constructor(tui: any, theme: any, externalDone: (r: ReadModeResult | null) => void) {
 		this.tui = tui;
@@ -117,8 +125,12 @@ class ReadModeComponent implements Component, Focusable {
 
 	// ── Scroll helpers ────────────────────────────────────────────────────
 
+	private footerLines(): number {
+		return FOOTER_STATIC_LINES + this.inputVisualLines;
+	}
+
 	private vh(): number {
-		return Math.max(1, this.tui.terminal.rows - HEADER_LINES - FOOTER_LINES);
+		return Math.max(1, this.tui.terminal.rows - HEADER_LINES - this.footerLines());
 	}
 
 	private maxScroll(): number {
@@ -216,6 +228,77 @@ class ReadModeComponent implements Component, Focusable {
 
 	// ── Rendering ─────────────────────────────────────────────────────────
 
+	// ── Input wrapping ────────────────────────────────────────────────────
+
+	/**
+	 * Wrap `text` into visual lines of at most `wrapWidth` display columns,
+	 * and locate the cursor (string index) at a (row, col) in the wrapped
+	 * output. Breaks on any character boundary (no word-boundary logic), so
+	 * cursor mapping is exact for any unicode input. Input has no ANSI so
+	 * `visibleWidth(ch)` is sufficient to handle wide chars/emoji.
+	 */
+	private wrapInput(
+		text: string,
+		cursor: number,
+		wrapWidth: number,
+	): { lines: string[]; cursorRow: number; cursorCol: number } {
+		const lines: string[] = [];
+		let current = "";
+		let currentWidth = 0;
+		let idx = 0; // string index consumed so far
+		let cursorRow = 0;
+		let cursorCol = 0;
+		let cursorPlaced = false;
+
+		const placeCursor = () => {
+			cursorRow = lines.length;
+			cursorCol = currentWidth;
+			cursorPlaced = true;
+		};
+
+		for (const ch of text) {
+			if (idx === cursor && !cursorPlaced) placeCursor();
+			const w = Math.max(1, visibleWidth(ch));
+			if (currentWidth + w > wrapWidth) {
+				lines.push(current);
+				current = "";
+				currentWidth = 0;
+				// If the cursor sat at the break point, it now belongs to the new line.
+				if (cursorPlaced && cursorRow === lines.length - 1 && cursorCol === wrapWidth) {
+					cursorRow = lines.length;
+					cursorCol = 0;
+				}
+			}
+			current += ch;
+			currentWidth += w;
+			idx += ch.length;
+		}
+		if (idx === cursor && !cursorPlaced) {
+			// Cursor is at end-of-text. If the last line is already full, it should
+			// render on a fresh line below.
+			if (currentWidth >= wrapWidth) {
+				lines.push(current);
+				current = "";
+				currentWidth = 0;
+			}
+			placeCursor();
+		}
+		lines.push(current);
+		return { lines, cursorRow, cursorCol };
+	}
+
+	/** Split a plain (no-ANSI) string at visible column `col`. */
+	private splitAtVisibleCol(plain: string, col: number): [string, string] {
+		let w = 0;
+		let i = 0;
+		for (const ch of plain) {
+			if (w >= col) break;
+			w += Math.max(1, visibleWidth(ch));
+			i += ch.length;
+		}
+		return [plain.slice(0, i), plain.slice(i)];
+	}
+
 	private renderContent(width: number): string[] {
 		if (this.cachedRenderWidth !== width) {
 			const lines: string[] = [];
@@ -249,6 +332,11 @@ class ReadModeComponent implements Component, Focusable {
 		const th = this.theme;
 		const termRows = this.tui.terminal.rows;
 		const all = this.renderContent(width);
+		// Wrap input first so vh() accounts for this frame's footer height,
+		// not the previous frame's.
+		const wrapWidth = Math.max(1, width - INPUT_PREFIX_WIDTH);
+		const wrappedInput = this.wrapInput(this.inputText, this.inputCursor, wrapWidth);
+		this.inputVisualLines = wrappedInput.lines.length;
 		const vh = this.vh();
 		const total = all.length;
 		const maxS = Math.max(0, total - vh);
@@ -277,23 +365,37 @@ class ReadModeComponent implements Component, Focusable {
 		// Pad remaining viewport
 		for (let i = visible.length; i < vh; i++) lines.push("");
 
-		// Footer (5 lines)
+		// Footer (4 static lines + N wrapped input lines)
 		const below = total - (this.scrollOffset + vh);
 		lines.push(below > 0
 			? truncateToWidth(th.fg("dim", `  ↓ ${below} more below`), width)
 			: "");
 		lines.push(this.renderHr(width));
 
-		// Input line with cursor
-		const before = this.inputText.slice(0, this.inputCursor);
-		const after = this.inputText.slice(this.inputCursor);
-		const cursorChar = after.length > 0 ? after[0] : " ";
-		const rest = after.length > 0 ? after.slice(1) : "";
+		// Input line(s) with cursor, wrapped to fit terminal width.
+		const { lines: inputLines, cursorRow, cursorCol } = wrappedInput;
 		const marker = this.focused ? CURSOR_MARKER : "";
-		lines.push(truncateToWidth(
-			th.fg("accent", "> ") + `${before}${marker}\x1b[7m${cursorChar}\x1b[27m${rest}`,
-			width,
-		));
+		for (let row = 0; row < inputLines.length; row++) {
+			const lineText = inputLines[row];
+			const prefix = row === 0 ? th.fg("accent", INPUT_PREFIX) : "  ";
+			if (row !== cursorRow) {
+				lines.push(truncateToWidth(prefix + lineText, width));
+				continue;
+			}
+			const [before, after] = this.splitAtVisibleCol(lineText, cursorCol);
+			// Grab one grapheme/codepoint for the cursor cell so inverse video lands on it.
+			let cursorChar = " ";
+			let rest = "";
+			if (after.length > 0) {
+				const first = after[Symbol.iterator]().next().value as string;
+				cursorChar = first;
+				rest = after.slice(first.length);
+			}
+			lines.push(truncateToWidth(
+				prefix + `${before}${marker}\x1b[7m${cursorChar}\x1b[27m${rest}`,
+				width,
+			));
+		}
 		lines.push(this.renderHr(width));
 		lines.push(truncateToWidth(
 			th.fg("dim", "  ↑↓ scroll • PgUp/PgDn page • Home/End • Enter send • Esc cancel"),
